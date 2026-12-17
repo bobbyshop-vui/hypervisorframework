@@ -10,6 +10,7 @@
 #define HVF_HV_VCPU_TYPES__
 
 #include <Hypervisor/hv_base.h>
+#include <Hypervisor/hv_vm_types.h>   /* hv_ipa_t */
 
 HV_EXTERN_C_BEGIN
 
