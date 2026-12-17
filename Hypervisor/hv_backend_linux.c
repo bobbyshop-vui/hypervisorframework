@@ -136,7 +136,9 @@ hv_return_t hv_errno_to_hv(int err)
     case ENOSPC:     return HV_NO_RESOURCES;
     case EFAULT:     return HV_FAULT;
     case ENOTSUP:    return HV_UNSUPPORTED;
+#if defined(EOPNOTSUPP) && (EOPNOTSUPP != ENOTSUP)
     case EOPNOTSUPP: return HV_UNSUPPORTED;
+#endif
     default:         return HV_ERROR;
     }
 }

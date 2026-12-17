@@ -24,26 +24,26 @@ FW="$OUT/Hypervisor.framework"
 NAME=Hypervisor
 VERSION=1.0
 
-SRC_DIR="$ROOT/Hypervisor/src"
-HDR_DIR="$ROOT/Hypervisor/Hypervisor"
+FW_DIR="$ROOT/Hypervisor"          # the Xcode target folder
+SRC_DIR="$FW_DIR"
 
 CXXFLAGS_COMMON=(
     -std=gnu11
     -fPIC
     -fvisibility=hidden
     -Wall -Wextra -Wno-unused-parameter
-    -I"$ROOT/Hypervisor"
+    -I"$ROOT"
     -I"$SRC_DIR"
 )
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
     # Only the macOS conformance backend is compiled here; the KVM backend is
     # #if-guarded to Linux and would need real <linux/kvm.h> to build.
-    BACKENDS=("$SRC_DIR/backend/hv_backend_macos.c")
+    BACKENDS=("$SRC_DIR/hv_backend_macos.c")
     PLATFORM_FLAGS=(-mmacosx-version-min=11.0)
     LINK_FLAGS=(-dynamiclib -install_name "@rpath/$NAME.framework/Versions/A/$NAME")
 else
-    BACKENDS=("$SRC_DIR/backend/hv_backend_linux.c")
+    BACKENDS=("$SRC_DIR/hv_backend_linux.c")
     PLATFORM_FLAGS=()
     LINK_FLAGS=(-shared -Wl,-soname,lib$NAME.so)
 fi
@@ -66,7 +66,8 @@ echo "  LD   $FW/Versions/A/$NAME"
 clang "${OBJS[@]}" "${LINK_FLAGS[@]}" -o "$FW/Versions/A/$NAME"
 
 # Public headers.
-cp "$HDR_DIR"/*.h "$FW/Versions/A/Headers/Hypervisor/"
+cp "$FW_DIR"/*.h "$FW/Versions/A/Headers/Hypervisor/"
+rm -f "$FW/Versions/A/Headers/Hypervisor/hv_internal.h"
 
 cat > "$FW/Versions/A/Modules/module.modulemap" <<EOF
 framework module $NAME {
