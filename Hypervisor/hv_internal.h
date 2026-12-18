@@ -48,7 +48,14 @@ static inline bool hv_sysreg_is_valid(uint16_t v)
 /* ------------------------------------------------------------------ */
 
 typedef struct hv_vcpu_state {
-    uint32_t          id;          /* dense vCPU index, the hv_vcpu_t handle */
+    uint32_t          id;          /* dense public handle (hv_vcpu_t) */
+    /*
+     * KVM vCPU id. KVM keeps a destroyed vCPU in kvm->vcpu_array until the
+     * whole VM is destroyed (kvm_vcpu_release only drops the kvm reference;
+     * kvm_destroy_vcpus runs at VM teardown), so an id can never be reused
+     * within one VM lifetime. A fresh id is therefore issued per create.
+     */
+    uint32_t          kvm_id;
     int               run_fd;      /* KVM vcpu fd, owned by the creating thread */
     void             *run_mmap;    /* kvm_run, shared with the kernel */
     size_t            run_mmap_sz;
@@ -71,9 +78,10 @@ typedef struct hv_vcpu_state {
 } hv_vcpu_state_t;
 
 typedef struct hv_mem_slot {
-    hv_ipa_t ipa;
+    hv_ipa_t ipa;      /* guest physical base */
     size_t   size;
-    int      slot;
+    int      slot;     /* KVM memory slot index */
+    void    *addr;     /* host virtual base (needed to re-register) */
     bool     used;
 } hv_mem_slot_t;
 
@@ -88,6 +96,7 @@ typedef struct hv_vm_state {
     uint32_t        max_vcpus;
     hv_mem_slot_t   slots[HV_MAX_MEM_SLOTS];
     int             next_slot;
+    uint32_t        next_kvm_vcpu_id;
     bool            gic_present;
 } hv_vm_state_t;
 

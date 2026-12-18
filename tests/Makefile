@@ -21,12 +21,12 @@ UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
   FW        := $(BUILD)/Hypervisor.framework
   FW_BIN    := $(FW)/Versions/A/Hypervisor
-  CFLAGS    := -std=gnu11 -Wall -Wextra -O1 -g -I$(FW)/Headers $(TESTINC)
+  CFLAGS    := -std=gnu11 -Wall -Wextra -O1 -g -I$(ROOT) $(TESTINC)
   LDFLAGS   := -F$(BUILD) -framework Hypervisor -Wl,-rpath,$(BUILD)
   FW_RULE   := $(FW_BIN)
 else
   FW        := $(BUILD)/libHypervisor.so
-  CFLAGS    := -std=gnu11 -Wall -Wextra -O1 -g -I$(ROOT)/Hypervisor $(TESTINC)
+  CFLAGS    := -std=gnu11 -Wall -Wextra -O1 -g -I$(ROOT) $(TESTINC)
   LDFLAGS   := -L$(BUILD) -lHypervisor -Wl,-rpath,$(BUILD)
   FW_RULE   := $(FW)
 endif

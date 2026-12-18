@@ -390,7 +390,16 @@ static void test_run_loop(void)
         printf("   exit reason: %u\n", (unsigned)exit_info->reason);
         printf("   syndrome:    0x%llx\n",
                (unsigned long long)exit_info->exception.syndrome);
-        CHECK(exit_info->reason <= HV_EXIT_REASON_UNKNOWN);
+        printf("   phys addr:   0x%llx\n",
+               (unsigned long long)exit_info->exception.physical_address);
+
+        /*
+         * The guest's final instruction reads an address with no memory slot,
+         * so the run must end with an exception report, and the reported
+         * physical address must be the one the guest touched.
+         */
+        CHECK_EQ(exit_info->reason, HV_EXIT_REASON_EXCEPTION);
+        CHECK_EQ(exit_info->exception.physical_address, GUEST_UNMAPPED_ADDR);
 
         /*
          * The guest must have stored its token. Read it back through the host

@@ -50,23 +50,36 @@
 #define CORE_PSTATE      KVM_R_CORE(pstate, 33u * 8u)
 
 /*
- * fp_regs is struct user_fpsimd_state, which follows the pstate slot:
- *   vregs[32]  (16 bytes each)
- *   fpsr        (4)
- *   fpcr        (4)
- *   reserved[2] (8)
+ * fp_regs is struct user_fpsimd_state. It does not start right after pstate:
+ * the kernel's struct kvm_regs lays out
+ *
+ *   user_pt_regs regs   34 * 8  = 272 bytes  (indices 0..67)
+ *   sp_el1               8      =   8        (68)
+ *   elr_el1              8      =   8        (70)
+ *   spsr[KVM_NR_SPSR=5]  5 * 8  =  40        (72..81)
+ *   [8 bytes padding so fp_regs is 16-byte aligned]
+ *   fp_regs.vregs[32]    32 * 16 = 512       (84..211)
+ *   fp_regs.fpsr         4                   (212)
+ *   fp_regs.fpcr         4                   (213)
+ *
+ * Indices count 32-bit slots, since KVM_REG_ARM_CORE_REG() divides the field
+ * offset by sizeof(__u32). Verified against offsetof() in the guest: fp_regs
+ * is at byte 336 (index 84), fpsr at 848 (index 212), fpcr at 852 (213).
+ *
+ * Sizes are strict: vregs must be accessed as KVM_REG_SIZE_U128, fpsr/fpcr as
+ * KVM_REG_SIZE_U32; a mismatch is rejected with EINVAL
+ * (core_reg_size_from_offset in arch/arm64/kvm/guest.c).
  */
-#define FP_BASE_OFF      (34u * 8u)
-#define FP_VREG(n)       KVM_R_CORE(vregs, FP_BASE_OFF + (n) * 16u)
-#define FP_FPSR          KVM_R_CORE(fpsr, FP_BASE_OFF + 32u * 16u)
-#define FP_FPCR          KVM_R_CORE(fpcr, FP_BASE_OFF + 32u * 16u + 4u)
+#define FP_VREG_IDX(n)   (84u + (n) * 4u)
+#define FP_FPSR_IDX      212u
+#define FP_FPCR_IDX      213u
 
 #define KVM_REG_ARM_CORE_IDX(idx) \
     (KVM_REG_ARM64 | KVM_REG_SIZE_U64 | KVM_REG_ARM_CORE | ((uint64_t)(idx)))
 
-/*
- * A 128-bit core register (a SIMD&FP vector) needs KVM_REG_SIZE_U128.
- */
+#define KVM_REG_ARM_CORE_IDX32(idx) \
+    (KVM_REG_ARM64 | KVM_REG_SIZE_U32 | KVM_REG_ARM_CORE | ((uint64_t)(idx)))
+
 #define KVM_REG_ARM_CORE_IDX128(idx) \
     (KVM_REG_ARM64 | KVM_REG_SIZE_U128 | KVM_REG_ARM_CORE | ((uint64_t)(idx)))
 
@@ -332,6 +345,7 @@ hv_return_t hv_backend_mem_map(void *addr, hv_ipa_t ipa, size_t size,
     vm->slots[slot].ipa = ipa;
     vm->slots[slot].size = size;
     vm->slots[slot].slot = slot;
+    vm->slots[slot].addr = addr;
     vm->slots[slot].used = true;
     vm->next_slot = slot + 1;
 
@@ -364,13 +378,27 @@ hv_return_t hv_backend_mem_protect(hv_ipa_t ipa, size_t size,
     hv_vm_state_t *vm = hv_vm_state();
     hv_return_t rc = HV_BAD_ARGUMENT;
 
+    /*
+     * KVM has no ioctl to change a slot's permissions in place: the slot is
+     * re-registered. That requires the original host address, which is why it
+     * is recorded at map time, and the whole slot must be re-registered
+     * because a slot is indivisible.
+     */
     pthread_mutex_lock(&vm->lock);
     for (int i = 0; i < (int)HV_MAX_MEM_SLOTS; i++) {
-        if (vm->slots[i].used && vm->slots[i].ipa <= ipa &&
+        if (!vm->slots[i].used)
+            continue;
+        if (vm->slots[i].ipa <= ipa &&
             (vm->slots[i].ipa + vm->slots[i].size) >= (ipa + size)) {
-            /* Re-register the slot with the new permission set. */
-            rc = kvm_set_user_memory(vm, vm->slots[i].slot, NULL, ipa, size,
-                                     flags, true);
+            /* Host protection follows the guest permission set. */
+            if (mprotect(vm->slots[i].addr, vm->slots[i].size,
+                         host_prot_for_flags(flags)) < 0) {
+                rc = hv_errno_to_hv(errno);
+                break;
+            }
+            rc = kvm_set_user_memory(vm, vm->slots[i].slot,
+                                     vm->slots[i].addr, vm->slots[i].ipa,
+                                     vm->slots[i].size, flags, true);
             break;
         }
     }
@@ -380,25 +408,17 @@ hv_return_t hv_backend_mem_protect(hv_ipa_t ipa, size_t size,
 
 hv_return_t hv_backend_invalidate_tlb(hv_ipa_t ipa, size_t size)
 {
-    hv_vm_state_t *vm = hv_vm_state();
-    struct kvm_memory_slot_unmap_id {
-        uint64_t start;
-        uint64_t end;
-    } range;
+    (void)ipa;
+    (void)size;
 
     /*
-     * KVM does not expose a range-scoped stage-1 flush on arm64; the
-     * documented way for a VMM to drop stale translations after the guest
-     * rewrites page tables is KVM_ARM_VM_IPA_SIZE-independent. Emulate the
-     * contract with the guest-memory-cache flush when available.
+     * On arm64 the guest owns its stage-1 translation tables and invalidates
+     * its own stage-1 TLB entries with TLBI instructions; stage-2 knowledge
+     * lives in KVM. KVM offers no range-scoped flush ioctl on arm64, and a
+     * VMM changing a memory slot already causes the stage-2 mappings to be
+     * rebuilt by KVM_SET_USER_MEMORY_REGION. Report unsupported rather than
+     * pretending a flush happened.
      */
-    range.start = (uint64_t)ipa;
-    range.end = (uint64_t)ipa + size;
-
-#ifdef KVM_ARM_MTE_COPY_TAGS
-    (void)range;
-#endif
-    (void)vm;
     return HV_UNSUPPORTED;
 }
 
@@ -410,12 +430,21 @@ hv_return_t hv_backend_vcpu_create(hv_vcpu_state_t *st, uint32_t id)
 {
     hv_vm_state_t *vm = hv_vm_state();
 
-    if (id >= vm->max_vcpus)
-        return HV_BAD_ARGUMENT;
+    /*
+     * KVM vCPU ids are never reused: a destroyed vCPU lingers in
+     * kvm->vcpu_array until VM teardown, so re-creating the same id fails
+     * with EEXIST (see kvm_vcpu_release vs kvm_destroy_vcpus in
+     * virt/kvm/kvm_main.c). Issue a fresh id on every create.
+     */
+    uint32_t kvm_id = vm->next_kvm_vcpu_id++;
+    if (kvm_id >= vm->max_vcpus)
+        return HV_NO_RESOURCES;
 
-    int fd = kvm_vm_ioctl(vm->vm_fd, KVM_CREATE_VCPU, (void *)(uintptr_t)id);
-    if (fd < 0)
+    int fd = kvm_vm_ioctl(vm->vm_fd, KVM_CREATE_VCPU, (void *)(uintptr_t)kvm_id);
+    if (fd < 0) {
+        hv_debug("KVM_CREATE_VCPU(%u) failed: %s\n", kvm_id, strerror(errno));
         return hv_errno_to_hv(errno);
+    }
 
     /*
      * Pick the guest CPU model. KVM_ARM_PREFERRED_TARGET asks the kernel what
@@ -430,6 +459,7 @@ hv_return_t hv_backend_vcpu_create(hv_vcpu_state_t *st, uint32_t id)
         if (kvm_vcpu_ioctl(fd, KVM_ARM_VCPU_INIT, &probe) < 0) {
             if (kvm_vcpu_ioctl(fd, KVM_ARM_VCPU_INIT, &init) < 0) {
                 int e = errno;
+                hv_debug("KVM_ARM_VCPU_INIT(zeroed) failed: %s\n", strerror(e));
                 close(fd);
                 return hv_errno_to_hv(e);
             }
@@ -437,6 +467,8 @@ hv_return_t hv_backend_vcpu_create(hv_vcpu_state_t *st, uint32_t id)
     } else {
         if (kvm_vcpu_ioctl(fd, KVM_ARM_VCPU_INIT, &init) < 0) {
             int e = errno;
+            hv_debug("KVM_ARM_VCPU_INIT failed: %s (target=%u)\n",
+                     strerror(e), init.target);
             close(fd);
             return hv_errno_to_hv(e);
         }
@@ -456,6 +488,7 @@ hv_return_t hv_backend_vcpu_create(hv_vcpu_state_t *st, uint32_t id)
 
     int mmap_size = kvm_ioctl(vm->kvm_fd, KVM_GET_VCPU_MMAP_SIZE, NULL);
     if (mmap_size <= 0) {
+        hv_debug("KVM_GET_VCPU_MMAP_SIZE failed: %s\n", strerror(errno));
         close(fd);
         return hv_errno_to_hv(errno);
     }
@@ -464,6 +497,7 @@ hv_return_t hv_backend_vcpu_create(hv_vcpu_state_t *st, uint32_t id)
                      MAP_SHARED, fd, 0);
     if (run == MAP_FAILED) {
         int e = errno;
+        hv_debug("mmap(kvm_run) failed: %s\n", strerror(e));
         close(fd);
         return hv_errno_to_hv(e);
     }
@@ -471,6 +505,7 @@ hv_return_t hv_backend_vcpu_create(hv_vcpu_state_t *st, uint32_t id)
     st->run_fd = fd;
     st->run_mmap = run;
     st->run_mmap_sz = (size_t)mmap_size;
+    st->kvm_id = kvm_id;
     st->created = true;
     return HV_SUCCESS;
 }
@@ -492,27 +527,25 @@ hv_return_t hv_backend_vcpu_destroy(hv_vcpu_state_t *st)
 /* MVFR/exit reason helpers ------------------------------------------- */
 
 /*
- * Populate exception detail. KVM does not publish ESR/FAR through kvm_run on
- * arm64 (struct kvm_sync_regs holds only device_irq_level), so the fault
- * registers must be read back out of the vCPU with KVM_GET_ONE_REG.
+ * ESR_ELx description for a userspace-emulated device access.
+ *
+ * A data abort on a guest physical address with no memory slot does not make
+ * the guest take an exception; KVM traps it and hands the access to userspace
+ * via KVM_EXIT_MMIO. There is therefore no architectural ESR_ELx to report,
+ * and the guest's own ESR_EL1 is unrelated (and typically untouched). Report a
+ * data abort from a lower exception level with "synchronous external abort",
+ * which is the standard encoding for a device access serviced outside the
+ * guest, and leave ISV clear because KVM does not tell us the access width.
  */
-static void fill_exception_exit(hv_vcpu_state_t *st)
+#define HV_ESR_EC_DABT_LOWER   (0x24ull << 26)  /* EC: data abort, lower EL */
+#define HV_ESR_DFSC_SYNC_EXT   (0x10ull)        /* synchronous external abort */
+
+static void fill_mmio_exit(hv_vcpu_state_t *st, uint64_t fault_ipa)
 {
-    uint64_t esr = 0;
-    uint64_t far = 0;
-
     st->exit_info.reason = HV_EXIT_REASON_EXCEPTION;
-    st->exit_info.exception.physical_address = 0;
-
-    (void)kvm_get_one_reg(st->run_fd,
-                          KVM_REG_ARM64_SYSREG_ID(HV_SYS_REG_ESR_EL1),
-                          &esr, sizeof(esr));
-    (void)kvm_get_one_reg(st->run_fd,
-                          KVM_REG_ARM64_SYSREG_ID(HV_SYS_REG_FAR_EL1),
-                          &far, sizeof(far));
-
-    st->exit_info.exception.syndrome = esr;
-    st->exit_info.exception.virtual_address = far;
+    st->exit_info.exception.syndrome = HV_ESR_EC_DABT_LOWER | HV_ESR_DFSC_SYNC_EXT;
+    st->exit_info.exception.virtual_address = fault_ipa;
+    st->exit_info.exception.physical_address = fault_ipa;
 }
 
 hv_return_t hv_backend_vcpu_run(hv_vcpu_state_t *st)
@@ -536,8 +569,7 @@ hv_return_t hv_backend_vcpu_run(hv_vcpu_state_t *st)
          * an unhandled access as an exception, so report the architectural
          * fault registers and the faulting physical address.
          */
-        fill_exception_exit(st);
-        st->exit_info.exception.physical_address = run->mmio.phys_addr;
+        fill_mmio_exit(st, run->mmio.phys_addr);
         return HV_SUCCESS;
 
     case KVM_EXIT_SYSTEM_EVENT:
@@ -597,8 +629,8 @@ hv_return_t hv_backend_vcpu_set_pending_interrupt(hv_vcpu_state_t *st,
     line = (type == HV_INTERRUPT_TYPE_FIQ) ? 1u : 0u;
 
     irqnum = ((uint32_t)KVM_ARM_IRQ_TYPE_CPU << KVM_ARM_IRQ_TYPE_SHIFT)
-           | (((uint32_t)st->id & 0x0ffu) << KVM_ARM_IRQ_VCPU_SHIFT)
-           | ((((uint32_t)st->id >> 8) & 0x0fu) << KVM_ARM_IRQ_VCPU2_SHIFT)
+           | ((st->kvm_id & 0x0ffu) << KVM_ARM_IRQ_VCPU_SHIFT)
+           | (((st->kvm_id >> 8) & 0x0fu) << KVM_ARM_IRQ_VCPU2_SHIFT)
            | (line & KVM_ARM_IRQ_NUM_MASK);
 
     memset(&irq, 0, sizeof(irq));
@@ -640,13 +672,23 @@ hv_return_t hv_backend_get_reg(hv_vcpu_state_t *st, hv_reg_t reg,
         id = KVM_REG_ARM_CORE_IDX(CORE_PSTATE);
         return kvm_get_one_reg(st->run_fd, id, value, sizeof(*value));
 
-    case HV_REG_FPCR:
-        id = KVM_REG_ARM_CORE_IDX(FP_FPCR);
-        return kvm_get_one_reg(st->run_fd, id, value, sizeof(*value));
+    case HV_REG_FPCR: {
+        uint32_t v = 0;
+        hv_return_t rc = kvm_get_one_reg(st->run_fd,
+                                         KVM_REG_ARM_CORE_IDX32(FP_FPCR_IDX),
+                                         &v, sizeof(v));
+        *value = v;
+        return rc;
+    }
 
-    case HV_REG_FPSR:
-        id = KVM_REG_ARM_CORE_IDX(FP_FPSR);
-        return kvm_get_one_reg(st->run_fd, id, value, sizeof(*value));
+    case HV_REG_FPSR: {
+        uint32_t v = 0;
+        hv_return_t rc = kvm_get_one_reg(st->run_fd,
+                                         KVM_REG_ARM_CORE_IDX32(FP_FPSR_IDX),
+                                         &v, sizeof(v));
+        *value = v;
+        return rc;
+    }
 
     default:
         return HV_BAD_ARGUMENT;
@@ -678,13 +720,19 @@ hv_return_t hv_backend_set_reg(hv_vcpu_state_t *st, hv_reg_t reg,
         id = KVM_REG_ARM_CORE_IDX(CORE_PSTATE);
         return kvm_set_one_reg(st->run_fd, id, &value, sizeof(value));
 
-    case HV_REG_FPCR:
-        id = KVM_REG_ARM_CORE_IDX(FP_FPCR);
-        return kvm_set_one_reg(st->run_fd, id, &value, sizeof(value));
+    case HV_REG_FPCR: {
+        uint32_t v = (uint32_t)value;
+        return kvm_set_one_reg(st->run_fd,
+                               KVM_REG_ARM_CORE_IDX32(FP_FPCR_IDX),
+                               &v, sizeof(v));
+    }
 
-    case HV_REG_FPSR:
-        id = KVM_REG_ARM_CORE_IDX(FP_FPSR);
-        return kvm_set_one_reg(st->run_fd, id, &value, sizeof(value));
+    case HV_REG_FPSR: {
+        uint32_t v = (uint32_t)value;
+        return kvm_set_one_reg(st->run_fd,
+                               KVM_REG_ARM_CORE_IDX32(FP_FPSR_IDX),
+                               &v, sizeof(v));
+    }
 
     default:
         return HV_BAD_ARGUMENT;
@@ -705,16 +753,30 @@ hv_return_t hv_backend_set_sys_reg(hv_vcpu_state_t *st, hv_sys_reg_t reg,
     return kvm_set_one_reg(st->run_fd, id, &value, sizeof(value));
 }
 
+/*
+ * SIMD&FP vector access.
+ *
+ * A Q register is 16 bytes and KVM requires the matching 128-bit access size
+ * (core_reg_size_from_offset returns sizeof(__uint128_t) for fp_regs.vregs
+ * and rejects any other size). The index counts 32-bit slots, so each vector
+ * occupies four slots starting at FP_VREG_IDX(reg).
+ *
+ * Note: KVM refuses core-register access to the V registers when the vCPU has
+ * SVE enabled; the backend initialises vCPUs without the SVE feature, which
+ * matches Apple's API (it exposes only the 128-bit Q view).
+ */
 hv_return_t hv_backend_get_simd_fp(hv_vcpu_state_t *st, hv_simd_fp_reg_t reg,
                                    hv_simd_fp_uchar16_t *value)
 {
+    __uint128_t tmp = 0;
+    hv_return_t rc;
+
     if (reg >= 32)
         return HV_BAD_ARGUMENT;
 
-    uint64_t id = KVM_REG_ARM_CORE_IDX128(FP_VREG(reg));
-    __uint128_t tmp = 0;
-
-    hv_return_t rc = kvm_get_one_reg(st->run_fd, id, &tmp, sizeof(tmp));
+    rc = kvm_get_one_reg(st->run_fd,
+                         KVM_REG_ARM_CORE_IDX128(FP_VREG_IDX(reg)),
+                         &tmp, sizeof(tmp));
     if (rc != HV_SUCCESS)
         return rc;
 
@@ -725,14 +787,15 @@ hv_return_t hv_backend_get_simd_fp(hv_vcpu_state_t *st, hv_simd_fp_reg_t reg,
 hv_return_t hv_backend_set_simd_fp(hv_vcpu_state_t *st, hv_simd_fp_reg_t reg,
                                    hv_simd_fp_uchar16_t value)
 {
+    __uint128_t tmp = 0;
+
     if (reg >= 32)
         return HV_BAD_ARGUMENT;
 
-    uint64_t id = KVM_REG_ARM_CORE_IDX128(FP_VREG(reg));
-    __uint128_t tmp = 0;
-
     memcpy(&tmp, &value, 16);
-    return kvm_set_one_reg(st->run_fd, id, &tmp, sizeof(tmp));
+    return kvm_set_one_reg(st->run_fd,
+                           KVM_REG_ARM_CORE_IDX128(FP_VREG_IDX(reg)),
+                           &tmp, sizeof(tmp));
 }
 
 /* ------------------------------------------------------------------ */

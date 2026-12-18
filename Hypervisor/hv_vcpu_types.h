@@ -12,6 +12,21 @@
 #include <Hypervisor/hv_base.h>
 #include <Hypervisor/hv_vm_types.h>   /* hv_ipa_t */
 
+/*
+ * Apple declares these vector values with Clang's ext_vector_type. GCC does
+ * not implement that attribute and silently ignores it, which would make
+ * hv_simd_fp_uchar16_t one byte wide and corrupt SIMD/FP register traffic.
+ * __attribute__((vector_size(N))) is supported by both Clang and GCC on
+ * AArch64 and produces an equally sized, equally aligned vector.
+ */
+#if defined(__clang__)
+#define HV_VECTOR16 uint8_t __attribute__((ext_vector_type(16)))
+#define HV_VECTOR64 uint8_t __attribute__((ext_vector_type(64)))
+#else
+#define HV_VECTOR16 uint8_t __attribute__((vector_size(16)))
+#define HV_VECTOR64 uint8_t __attribute__((vector_size(64)))
+#endif
+
 HV_EXTERN_C_BEGIN
 
 /*!
@@ -72,7 +87,7 @@ typedef struct {
 /*!
  * @abstract Value of an ARM SIMD&FP register.
  */
-typedef uint8_t hv_simd_fp_uchar16_t __attribute__((ext_vector_type(16)));
+typedef HV_VECTOR16 hv_simd_fp_uchar16_t;
 
 /*!
  * @abstract Type of an ARM general purpose register.
@@ -155,7 +170,7 @@ enum {
 /*!
  * @abstract Value of the SME2 ZT0 register.
  */
-typedef uint8_t hv_sme_zt0_uchar64_t __attribute__((ext_vector_type(64)));
+typedef HV_VECTOR64 hv_sme_zt0_uchar64_t;
 
 /*!
  * @abstract Type of an ARM system register.

@@ -9,7 +9,7 @@
 # Layout produced:
 #   <out>/Hypervisor.framework/
 #       Hypervisor              (Mach-O dylib, install name @rpath/...)
-#       Headers/Hypervisor/*.h  (public headers)
+#       Headers/*.h            (public headers, flat as Apple ships them)
 #       Modules/module.modulemap
 #       Info.plist
 #       Versions/A/... symlinks (macOS framework versioning)
@@ -17,6 +17,17 @@
 # Usage: scripts/build-framework.sh [output-dir]
 #
 set -euo pipefail
+
+# Portable compiler: honour $CC, else clang, else cc/gcc.
+if [[ -n "${CC:-}" ]]; then
+    COMPILER="$CC"
+elif command -v clang >/dev/null 2>&1; then
+    COMPILER=clang
+elif command -v gcc >/dev/null 2>&1; then
+    COMPILER=gcc
+else
+    COMPILER=cc
+fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${1:-$ROOT/build}"
@@ -46,10 +57,14 @@ else
     BACKENDS=("$SRC_DIR/hv_backend_linux.c")
     PLATFORM_FLAGS=()
     LINK_FLAGS=(-shared -Wl,-soname,lib$NAME.so)
+    # Use the system kernel headers when present; otherwise the vendored UAPI
+    # subset. Probed without the vendored path so the fallback can engage.
+    if printf '#include <linux/kvm.h>\n' | "$COMPILER" -E -x c - >/dev/null 2>&1; then
+        :
+    else
+        PLATFORM_FLAGS+=(-I"$ROOT/vendor/linux-uapi")
+    fi
 fi
-
-rm -rf "$FW"
-mkdir -p "$FW/Versions/A/Headers/Hypervisor" "$FW/Versions/A/Modules" "$FW/Versions/A/Resources"
 
 OBJDIR="$(mktemp -d)"
 trap 'rm -rf "$OBJDIR"' EXIT
@@ -58,16 +73,29 @@ OBJS=()
 for src in "$SRC_DIR/hv_core.c" "$SRC_DIR/hv_gic.c" "${BACKENDS[@]}"; do
     obj="$OBJDIR/$(basename "${src%.c}").o"
     echo "  CC   ${src#$ROOT/}"
-    clang "${CXXFLAGS_COMMON[@]}" "${PLATFORM_FLAGS[@]}" -c "$src" -o "$obj"
+    "$COMPILER" "${CXXFLAGS_COMMON[@]}" "${PLATFORM_FLAGS[@]}" -c "$src" -o "$obj"
     OBJS+=("$obj")
 done
 
+if [[ "$(uname -s)" == "Linux" ]]; then
+    # On Linux the deliverable is a plain shared library, not a bundle.
+    SO="$OUT/lib$NAME.so"
+    mkdir -p "$OUT"
+    echo "  LD   $SO"
+    "$COMPILER" "${OBJS[@]}" "${LINK_FLAGS[@]}" -o "$SO"
+    echo "built: $SO"
+    exit 0
+fi
+
+rm -rf "$FW"
+mkdir -p "$FW/Versions/A/Headers" "$FW/Versions/A/Modules" "$FW/Versions/A/Resources"
+
 echo "  LD   $FW/Versions/A/$NAME"
-clang "${OBJS[@]}" "${LINK_FLAGS[@]}" -o "$FW/Versions/A/$NAME"
+"$COMPILER" "${OBJS[@]}" "${LINK_FLAGS[@]}" -o "$FW/Versions/A/$NAME"
 
 # Public headers.
-cp "$FW_DIR"/*.h "$FW/Versions/A/Headers/Hypervisor/"
-rm -f "$FW/Versions/A/Headers/Hypervisor/hv_internal.h"
+cp "$FW_DIR"/*.h "$FW/Versions/A/Headers/"
+rm -f "$FW/Versions/A/Headers/hv_internal.h"
 
 cat > "$FW/Versions/A/Modules/module.modulemap" <<EOF
 framework module $NAME {

@@ -290,6 +290,9 @@ hv_return_t hv_vm_create(hv_vm_config_t config)
         vm->el2_enabled = config->el2_enabled;
     }
 
+    /* A fresh VM starts with an empty KVM vCPU id space. */
+    vm->next_kvm_vcpu_id = 0;
+
     rc = hv_backend_create_vm(vm);
     if (rc == HV_SUCCESS)
         vm->created = true;
