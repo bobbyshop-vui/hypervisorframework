@@ -8,15 +8,24 @@
 #
 # Linux:  builds the framework as libHypervisor.so with the KVM backend, and
 #         runs the full suite including guest execution against /dev/kvm.
+#         The suite source follows the host architecture: arm64 and x86_64
+#         have different public API surfaces (hv_vcpu_* vs hv_vcpu_read_*).
 #
 
 ROOT      := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
 BUILD     := $(ROOT)/build
-TESTSRC   := $(ROOT)/tests/test_hypervisor.c
-TESTBIN   := $(BUILD)/test_hypervisor
 TESTINC   := -I$(ROOT)/tests
 
 UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+
+ifeq ($(UNAME_M),x86_64)
+  TESTSRC := $(ROOT)/tests/test_hypervisor_x86.c
+else
+  TESTSRC := $(ROOT)/tests/test_hypervisor.c
+endif
+
+TESTBIN   := $(BUILD)/test_hypervisor
 
 ifeq ($(UNAME_S),Darwin)
   FW        := $(BUILD)/Hypervisor.framework
